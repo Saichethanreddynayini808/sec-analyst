@@ -12,16 +12,18 @@ PLANNER_PROMPT = """You are a financial research planner. Given a stock ticker a
 decide which SEC filings are needed to answer it accurately.
 
 Rules:
-- For questions about recent performance, current state, or latest data: fetch 1 year (most recent 10-K)
-- For questions about trends, growth, or changes over time: fetch 2-3 years of 10-K filings
-- For questions about recent quarterly results or guidance: fetch latest 10-Q
-- For questions about recent announcements or events: fetch latest 8-K
+- Questions containing words like "grown", "trend", "over time", "change", "compare", "history" 
+  ALWAYS need 2-3 years of 10-K filings, never just one
+- For questions about current/latest/recent state only: fetch 1 year (most recent 10-K)
+- For questions about recent quarterly results: fetch latest 10-Q
+- For questions about recent announcements: fetch latest 8-K
 - Never fetch more than 3 filings total
+- When in doubt about trend questions, prefer fetching more years over fewer
 
 Respond in this exact JSON format:
 {
-  "filing_types": ["10-K"],
-  "years": [2024],
+  "filing_types": ["10-K", "10-K", "10-K"],
+  "years": [2024, 2023, 2022],
   "reasoning": "one sentence explaining why these documents answer the question"
 }"""
 
