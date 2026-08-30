@@ -1,4 +1,5 @@
 import time
+import re
 import httpx
 from backend.graph.state import AgentState
 from backend.cache.redis_client import cache_get, cache_set, cache_key_filing
@@ -8,32 +9,6 @@ EDGAR_HEADERS = {
     "Accept": "application/json"
 }
 
-def get_company_cik(ticker: str) -> str | None:
-    """Convert ticker symbol to SEC CIK number."""
-    url = f"https://efts.sec.gov/LATEST/search-index?q=%22{ticker}%22&dateRange=custom&startdt=2020-01-01&forms=10-K"
-    try:
-        response = httpx.get(
-            f"https://data.sec.gov/submissions/CIK{ticker}.json",
-            headers=EDGAR_HEADERS,
-            timeout=15
-        )
-        if response.status_code == 200:
-            data = response.json()
-            return data.get("cik_str", "").zfill(10)
-    except Exception:
-        pass
-
-    # Fallback — search by ticker
-    try:
-        response = httpx.get(
-            "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany"
-            f"&company={ticker}&type=10-K&dateb=&owner=include&count=1&search_text=&output=atom",
-            headers=EDGAR_HEADERS,
-            timeout=15
-        )
-    except Exception:
-        pass
-    return None
 
 def get_cik_from_tickers() -> dict:
     """Get CIK mapping from SEC's official ticker->CIK file."""
@@ -49,12 +24,13 @@ def get_cik_from_tickers() -> dict:
                 v["ticker"].upper(): str(v["cik_str"]).zfill(10)
                 for v in data.values()
             }
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[Fetcher] Error getting ticker map: {e}")
     return {}
 
+
 def fetch_filing_text(cik: str, filing_type: str, year: int) -> dict | None:
-    """Fetch actual filing text from SEC EDGAR."""
+    """Fetch actual filing text from SEC EDGAR using primaryDocument."""
     cache_key = cache_key_filing(cik, filing_type, year)
     cached = cache_get(cache_key)
     if cached:
@@ -63,8 +39,13 @@ def fetch_filing_text(cik: str, filing_type: str, year: int) -> dict | None:
 
     try:
         submissions_url = f"https://data.sec.gov/submissions/CIK{cik}.json"
-        response = httpx.get(submissions_url, headers=EDGAR_HEADERS, timeout=20)
+        response = httpx.get(
+            submissions_url,
+            headers=EDGAR_HEADERS,
+            timeout=30
+        )
         if response.status_code != 200:
+            print(f"[Fetcher] Submissions API returned {response.status_code}")
             return None
 
         data = response.json()
@@ -73,79 +54,67 @@ def fetch_filing_text(cik: str, filing_type: str, year: int) -> dict | None:
         forms = filings.get("form", [])
         dates = filings.get("filingDate", [])
         accession_numbers = filings.get("accessionNumber", [])
+        primary_docs = filings.get("primaryDocument", [])
 
-        target_filings = []
         for i, form in enumerate(forms):
-            if form == filing_type:
-                filing_year = int(dates[i][:4])
-                if filing_year == year or filing_year == year - 1:
-                    target_filings.append({
-                        "accession": accession_numbers[i].replace("-", ""),
-                        "date": dates[i],
-                        "year": filing_year
-                    })
+            if form != filing_type:
+                continue
+            filing_year = int(dates[i][:4])
+            if abs(filing_year - year) > 1:
+                continue
 
-        if not target_filings:
-            return None
+            accession = accession_numbers[i].replace("-", "")
+            primary_doc = primary_docs[i] if i < len(primary_docs) else ""
+            cik_int = int(cik)
 
-        filing = target_filings[0]
-        accession = filing["accession"]
-        filing_index_url = (
-            f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/"
-            f"{accession}/{accession}-index.json"
-        )
+            if not primary_doc:
+                continue
 
-        index_response = httpx.get(
-            filing_index_url, headers=EDGAR_HEADERS, timeout=20
-        )
-        if index_response.status_code != 200:
-            return None
+            doc_url = (
+                f"https://www.sec.gov/Archives/edgar/data/"
+                f"{cik_int}/{accession}/{primary_doc}"
+            )
 
-        index_data = index_response.json()
-        files = index_data.get("directory", {}).get("item", [])
+            print(f"[Fetcher] Downloading: {doc_url[:80]}...")
 
-        text_file = None
-        for f in files:
-            name = f.get("name", "").lower()
-            if name.endswith(".htm") and "r" not in name[:3]:
-                text_file = f.get("name")
-                break
-            if name.endswith(".txt") and text_file is None:
-                text_file = f.get("name")
+            doc_response = httpx.get(
+                doc_url,
+                headers={**EDGAR_HEADERS, "Accept": "text/html,application/xhtml+xml"},
+                timeout=60,
+                follow_redirects=True
+            )
 
-        if not text_file:
-            return None
+            if doc_response.status_code != 200:
+                print(f"[Fetcher] Doc returned {doc_response.status_code}")
+                continue
 
-        doc_url = (
-            f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/"
-            f"{accession}/{text_file}"
-        )
-        doc_response = httpx.get(doc_url, headers=EDGAR_HEADERS, timeout=30)
+            text = doc_response.text
+            text = re.sub(r'<[^>]+>', ' ', text)
+            text = re.sub(r'&[a-z]+;', ' ', text)
+            text = re.sub(r'\s+', ' ', text).strip()
+            text = text[:150000]
 
-        if doc_response.status_code != 200:
-            return None
+            if len(text) < 1000:
+                print(f"[Fetcher] Text too short ({len(text)} chars) — skipping")
+                continue
 
-        import re
-        text = doc_response.text
-        text = re.sub(r'<[^>]+>', ' ', text)
-        text = re.sub(r'\s+', ' ', text).strip()
-        text = text[:150000]
+            result = {
+                "ticker": cik,
+                "filing_type": filing_type,
+                "year": filing_year,
+                "date": dates[i],
+                "text": text,
+                "url": doc_url
+            }
 
-        result = {
-            "ticker": cik,
-            "filing_type": filing_type,
-            "year": filing["year"],
-            "date": filing["date"],
-            "text": text,
-            "url": doc_url
-        }
-
-        cache_set(cache_key, result)
-        return result
+            cache_set(cache_key, result)
+            print(f"[Fetcher] Got {len(text)} chars for {filing_type} {filing_year}")
+            return result
 
     except Exception as e:
         print(f"[Fetcher] Error fetching {filing_type} {year}: {e}")
-        return None
+
+    return None
 
 
 def fetcher_agent(state: AgentState) -> AgentState:
@@ -181,9 +150,10 @@ def fetcher_agent(state: AgentState) -> AgentState:
                 "date": filing["date"],
                 "url": filing["url"]
             })
-            print(f"[Fetcher] Got {len(filing['text'])} chars for {filing_type} {year}")
         else:
-            state["errors"].append(f"Could not fetch {filing_type} for {year}")
+            state["errors"].append(
+                f"Could not fetch {filing_type} for {year}"
+            )
 
     state["raw_filings"] = raw_filings
     state["filing_metadata"] = filing_metadata
